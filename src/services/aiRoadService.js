@@ -1,30 +1,16 @@
-// Real-data road-safety service:
-// 1. OpenStreetMap Nominatim/Photon + Overpass API -> real road polylines, schools & hospitals
+// Real-data road-safety service (Render backend proxy version):
+// 1. Render backend /api/geocode + /api/overpass -> real road polylines, schools & hospitals
 // 2. Circumcircle geometry + IRC highway physics -> real curve radius (m) & safe speed (km/h)
-// 3. Groq (primary) / Gemini (fallback) -> grounded safety advisories only
-// 4. Geniffy -> per-space recall & long-term corridor memory
+// 3. Render backend /api/advisory -> Groq (primary) / Gemini (fallback) server-side keys
+// 4. Render backend /api/geniffy/* -> per-space recall & long-term corridor memory
 
-const GEMINI_MODEL = 'gemini-3.1-flash-lite'
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
-const GROQ_MODEL = 'openai/gpt-oss-120b'
-const GENIFFY_BASE_URL = '/geniffy'
-const PHOTON_URL = 'https://photon.komoot.io/api/'
-const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search'
-
-// Independent working Overpass mirrors (removed broken overpass.ch and duplicate kumi alias)
-const OVERPASS_ENDPOINTS = [
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.openstreetmap.ru/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter'
-]
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
 const DEFAULT_TIMEOUT_MS = 15000
 const GRAVITY_MS2 = 9.81
 const SUPERELEVATION = 0.07
 const SIDE_FRICTION = 0.15
 
-// 30-minute scan cache so repeat searches are instant without hammering Overpass
 const scanCache = new Map()
 const CACHE_TTL_MS = 30 * 60 * 1000
 
@@ -36,10 +22,6 @@ const HIGHWAY_DEFAULT_SPEEDS = {
   tertiary: 50
 }
 
-function sleep(ms) {
-  return new Promise(resolve => window.setTimeout(resolve, ms))
-}
-
 async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), timeoutMs)
@@ -47,29 +29,6 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_M
     return await fetch(url, { ...options, signal: controller.signal })
   } finally {
     window.clearTimeout(timer)
-  }
-}
-
-function extractJsonObject(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return null
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim()
-
-  try {
-    return JSON.parse(cleaned)
-  } catch {
-    const start = cleaned.indexOf('{')
-    const end = cleaned.lastIndexOf('}')
-    if (start !== -1 && end > start) {
-      try {
-        return JSON.parse(cleaned.slice(start, end + 1))
-      } catch {
-        return null
-      }
-    }
-    return null
   }
 }
 
@@ -274,247 +233,56 @@ export function extractRealTelemetryFromOverpass(elements) {
   return { dashboardData, curves, zones, trendData }
 }
 
-export function buildNominatimCandidates(rawQuery) {
-  const clean = String(rawQuery || '').trim()
-  if (!clean) return []
-
-  const candidates = []
-  const seen = new Set()
-  const add = val => {
-    const normalized = String(val || '')
-      .replace(/\s+/g, ' ')
-      .replace(/\s*,\s*/g, ', ')
-      .replace(/^,\s*|,\s*$/g, '')
-      .trim()
-    if (!normalized || normalized.length < 2) return
-    const key = normalized.toLowerCase()
-    if (!seen.has(key)) {
-      seen.add(key)
-      candidates.push(normalized)
-    }
-  }
-
-  add(clean)
-
-  const withoutParens = clean.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim()
-  const commaParts = withoutParens.split(',').map(s => s.trim()).filter(Boolean)
-  const regionSuffix = commaParts.length >= 2 ? commaParts[commaParts.length - 1] : ''
-  const mainPart = commaParts[0] || withoutParens
-
-  if (withoutParens !== clean) {
-    add(withoutParens)
-  }
-
-  const noCodeMain = mainPart
-    .replace(/^(?:NH|SH|AH|ECR)[-\s]*\d*[A-Z]?\s+/i, '')
-    .replace(/\b\d+\s+Hairpin\s+Bends\b/i, '')
-    .trim()
-  if (noCodeMain && noCodeMain !== mainPart) {
-    add(regionSuffix ? `${noCodeMain}, ${regionSuffix}` : noCodeMain)
-  }
-
-  if (/\s+&\s+|\s+to\s+/i.test(noCodeMain)) {
-    const parts = noCodeMain.split(/\s+&\s+|\s+to\s+/i).map(s => s.trim()).filter(Boolean)
-    for (const part of parts) {
-      add(regionSuffix ? `${part}, ${regionSuffix}` : part)
-    }
-  }
-
-  const parenMatches = [...clean.matchAll(/\(([^)]+)\)/g)]
-  for (const match of parenMatches) {
-    const cleanedParen = match[1].replace(/\b(?:NH|SH|AH)[-\s]*\d+[A-Z]?\b/gi, ' ')
-    const tokens = cleanedParen
-      .split(/[,–—/-]+/)
-      .map(s => s.trim())
-      .filter(s => s.length >= 3 && !/^\d+$/.test(s))
-    if (tokens.length > 0) {
-      const midIdx = Math.floor(tokens.length / 2)
-      const ordered = [tokens[midIdx], ...tokens.filter((_, i) => i !== midIdx)]
-      for (const token of ordered) {
-        add(regionSuffix ? `${token}, ${regionSuffix}` : token)
-      }
-    }
-  }
-
-  const strippedRoadSuffix = noCodeMain
-    .replace(/\b(?:Road|Highway|Expressway|Bypass|Corridor|Ghat|Setu|Flyover|Gap)\b/gi, '')
-    .trim()
-  if (/[–—-]/.test(strippedRoadSuffix)) {
-    const towns = strippedRoadSuffix
-      .split(/[–—-]+/)
-      .map(s => s.trim())
-      .filter(s => s.length >= 3 && !/^\d+$/.test(s))
-    for (const town of towns) {
-      add(regionSuffix ? `${town}, ${regionSuffix}` : town)
-    }
-  } else if (strippedRoadSuffix && strippedRoadSuffix !== noCodeMain) {
-    add(regionSuffix ? `${strippedRoadSuffix}, ${regionSuffix}` : strippedRoadSuffix)
-  }
-
-  const firstWord = strippedRoadSuffix.split(/\s+/).find(w => w.length >= 4)
-  if (firstWord && regionSuffix) {
-    add(`${firstWord}, ${regionSuffix}`)
-  }
-
-  if (regionSuffix && /[–—-]/.test(regionSuffix)) {
-    const primaryRegion = regionSuffix.split(/[–—-]+/)[0].trim()
-    if (primaryRegion) {
-      add(`${noCodeMain}, ${primaryRegion}`)
-      if (firstWord) add(`${firstWord}, ${primaryRegion}`)
-    }
-  }
-
-  return candidates.slice(0, 6)
-}
-
-async function geocodeWithPhoton(query) {
+async function geocodeCorridor(rawQuery) {
   try {
-    const url = `${PHOTON_URL}?q=${encodeURIComponent(query)}&limit=1`
     const res = await fetchWithTimeout(
-      url,
-      { headers: { Accept: 'application/json' } },
-      7000
+      `${API_BASE_URL}/api/geocode`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: rawQuery })
+      },
+      12000
     )
     if (!res.ok) return null
     const data = await res.json()
-    const feature = Array.isArray(data?.features) ? data.features[0] : null
-    const coords = feature?.geometry?.coordinates
-    if (!Array.isArray(coords) || coords.length < 2) return null
-
-    const lng = Number(coords[0])
-    const lat = Number(coords[1])
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
-
-    const props = feature?.properties || {}
-    const label = [props.name, props.city || props.county || props.state]
-      .filter(Boolean)
-      .join(', ')
-
     return {
-      displayName: label || query,
-      lat,
-      lng
+      displayName: data.displayName || rawQuery,
+      lat: data.lat,
+      lng: data.lng
     }
   } catch {
     return null
   }
 }
 
-async function geocodeWithNominatim(query) {
-  try {
-    const url = `${NOMINATIM_URL}?format=json&limit=1&q=${encodeURIComponent(query)}`
-    const res = await fetchWithTimeout(
-      url,
-      { headers: { Accept: 'application/json' } },
-      7000
-    )
-    if (!res.ok) return null
-    const results = await res.json()
-    const hit = Array.isArray(results) ? results[0] : null
-    if (!hit) return null
-
-    const lat = Number(hit.lat)
-    const lng = Number(hit.lon)
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
-
-    return {
-      displayName: String(hit.display_name || query).split(',').slice(0, 2).join(', '),
-      lat,
-      lng
-    }
-  } catch {
-    return null
-  }
-}
-
-async function geocodeCorridor(rawQuery) {
-  const candidates = buildNominatimCandidates(rawQuery)
-  for (const candidate of candidates) {
-    const hit = (await geocodeWithPhoton(candidate)) || (await geocodeWithNominatim(candidate))
-    if (hit) {
-      return {
-        ...hit,
-        displayName: rawQuery.length <= 72 ? rawQuery : hit.displayName
-      }
-    }
-  }
-  return null
-}
-
-// Sequential Overpass with polite backoff + cooldown on 429/5xx
 async function fetchOverpassGeometry(lat, lng, radiusMeters = 2500) {
-  const ql = `[out:json][timeout:15];
-(
-  way["highway"~"^(trunk|primary|secondary|tertiary)$"](around:${radiusMeters},${lat},${lng});
-  node["amenity"~"^(school|hospital)$"](around:${radiusMeters},${lat},${lng});
-);
-out geom 100;`
-
-  let lastStatus = ''
-
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const res = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(ql)}`
-        },
-        12000
-      )
-
-      if (res.status === 429) {
-        lastStatus = 'HTTP 429'
-        // Polite backoff so we don't get IP-banned
-        await sleep(2500)
-        continue
-      }
-
-      if (res.status >= 500) {
-        lastStatus = `HTTP ${res.status}`
-        await sleep(800)
-        continue
-      }
-
-      if (!res.ok) {
-        lastStatus = `HTTP ${res.status}`
-        continue
-      }
-
-      const data = await res.json()
-      if (Array.isArray(data?.elements) && data.elements.length > 0) {
-        return data.elements
-      }
-      if (Array.isArray(data?.elements)) {
-        // Empty result is still a valid response from the server
-        return data.elements
-      }
-    } catch (err) {
-      lastStatus = err?.name === 'AbortError' ? 'timeout' : 'network'
-    }
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/overpass`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lat, lng, radius: radiusMeters })
+      },
+      22000
+    )
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const data = await res.json()
+    if (!Array.isArray(data?.elements)) throw new Error('Invalid Overpass response')
+    return data.elements
+  } catch {
+    throw new Error('OpenStreetMap road data unavailable. Please try again in a few seconds.')
   }
-
-  throw new Error(
-    `OpenStreetMap road data servers are busy${lastStatus ? ` (${lastStatus})` : ''}. Please click Retry in a few seconds.`
-  )
 }
 
 async function recallFromGeniffy(query) {
-  const apiKey = import.meta.env.VITE_GENIFFY_API_KEY
-  const space = import.meta.env.VITE_GENIFFY_SPACE || 'curveguard_default'
-  if (!apiKey) return { text: '', status: 'skipped' }
-
   try {
     const res = await fetchWithTimeout(
-      `${GENIFFY_BASE_URL}/context`,
+      `${API_BASE_URL}/api/geniffy/context`,
       {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'X-Geniffy-Space': space,
-          'Content-Type': 'application/json'
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: `Road safety hazards and curves for ${query}`
         })
@@ -522,208 +290,60 @@ async function recallFromGeniffy(query) {
       3000
     )
     if (!res.ok) return { text: '', status: `http_${res.status}` }
-
     const data = await res.json()
-    const text =
-      (typeof data === 'string' && data) ||
-      data?.context ||
-      data?.text ||
-      data?.summary ||
-      (Array.isArray(data?.memories)
-        ? data.memories.map(m => m?.text || m?.content || '').filter(Boolean).join('\n')
-        : '')
-
-    return { text: text.trim(), status: text.trim() ? 'recalled' : 'empty' }
+    return { text: data.text || '', status: data.status || 'empty' }
   } catch {
-    return { text: '', status: 'unavailable_in_browser' }
+    return { text: '', status: 'unavailable' }
   }
 }
 
 async function saveToGeniffy(summaryText) {
-  const apiKey = import.meta.env.VITE_GENIFFY_API_KEY
-  const space = import.meta.env.VITE_GENIFFY_SPACE || 'curveguard_default'
-  if (!apiKey || !summaryText) return false
-
+  if (!summaryText) return false
   try {
     const res = await fetchWithTimeout(
-      `${GENIFFY_BASE_URL}/memories`,
+      `${API_BASE_URL}/api/geniffy/memories`,
       {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'X-Geniffy-Space': space,
-          'Content-Type': 'application/json'
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: summaryText })
       },
       3000
     )
-    return res.ok
+    if (!res.ok) return false
+    const data = await res.json()
+    return Boolean(data.ok)
   } catch {
     return false
   }
 }
 
-async function resolveTypoWithGemini(query) {
-  const apiKey = import.meta.env.VITE_GEMINI_API_KEY
-  if (!apiKey) return null
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`
+async function fetchAiSafetyAdvisory(location, telemetry, recalledMemory) {
   try {
     const res = await fetchWithTimeout(
-      url,
+      `${API_BASE_URL}/api/advisory`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Correct any spelling mistake in this road or place name and return ONLY JSON {"place": "Canonical Place Name, State, Country"} for: "${query}"`
-                }
-              ]
-            }
-          ],
-          generationConfig: { responseMimeType: 'application/json' }
-        })
+        body: JSON.stringify({ location, telemetry, recalledMemory })
       },
-      6000
+      15000
     )
-    if (!res.ok) return null
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const data = await res.json()
-    const raw = (data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('')
-    const parsed = extractJsonObject(raw)
-    return typeof parsed?.place === 'string' && parsed.place.trim() ? parsed.place.trim() : null
+    return {
+      summary: data.summary || '',
+      alerts: Array.isArray(data.alerts) ? data.alerts : null,
+      aiLabel: data.aiLabel || 'OpenStreetMap + IRC Physics',
+      sources: Array.isArray(data.sources) ? data.sources : []
+    }
   } catch {
-    return null
-  }
-}
-
-async function fetchAiSafetyAdvisory(location, telemetry, recalledMemory) {
-  const topCurvesText = telemetry.curves
-    .slice(0, 4)
-    .map(c => `${c.name} (R=${c.radius}m, safe ${c.safeSpeed} km/h, approach ${c.approachSpeed} km/h, ${c.risk})`)
-    .join('; ')
-
-  const prompt = `You are a road-safety advisor for CurveGuard.
-Real OpenStreetMap + physics measurements for "${location}":
-- Measured curves: ${telemetry.dashboardData.totalCurves} (${telemetry.dashboardData.highRisk} High, ${telemetry.dashboardData.mediumRisk} Medium, ${telemetry.dashboardData.lowRisk} Low)
-- Key measured bends: ${topCurvesText}
-- Mapped schools: ${telemetry.dashboardData.schools}, hospitals: ${telemetry.dashboardData.hospitals}
-${recalledMemory ? `- Recalled Geniffy memory: ${recalledMemory}` : ''}
-
-Return ONLY valid JSON:
-{
-  "summary": "1-2 concise sentences combining these real measurements with known local driving hazards (fog, rain, heavy trucks, ghat visibility).",
-  "alerts": [
-    {
-      "id": "AL-1",
-      "title": "Short hazard title",
-      "message": "Actionable 1-sentence warning referencing the real bends or zones above",
-      "iconType": "crash",
-      "tone": "high",
-      "severity": "High"
-    }
-  ]
-}
-Provide 3 to 4 alerts with iconType strictly "crash", "curve", "school", or "hospital" and tone strictly "high", "medium", or "neutral". Do NOT invent fake coordinates or alter the measured numbers.`
-
-  // 1. Groq FIRST (fast)
-  const groqKey = import.meta.env.VITE_GROQ_API_KEY
-  if (groqKey) {
-    try {
-      const res = await fetchWithTimeout(
-        GROQ_URL,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${groqKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            model: GROQ_MODEL,
-            temperature: 0.2,
-            response_format: { type: 'json_object' },
-            messages: [
-              { role: 'system', content: 'Return strictly valid JSON.' },
-              { role: 'user', content: prompt }
-            ]
-          })
-        },
-        9000
-      )
-      if (res.ok) {
-        const data = await res.json()
-        const parsed = extractJsonObject(data?.choices?.[0]?.message?.content || '')
-        if (parsed) {
-          return {
-            summary: String(parsed.summary || '').trim(),
-            alerts: Array.isArray(parsed.alerts) ? parsed.alerts : null,
-            aiLabel: 'OSM Physics + Groq',
-            sources: []
-          }
-        }
-      } else {
-        console.warn(`Groq -> ${res.status}`)
-      }
-    } catch {
-      // Fall through to Gemini
+    return {
+      summary: '',
+      alerts: null,
+      aiLabel: 'OpenStreetMap + IRC Physics',
+      sources: []
     }
   }
-
-  // 2. Gemini fallback (comma-separated keys supported)
-  const rawKeys = import.meta.env.VITE_GEMINI_API_KEY || ''
-  const geminiKeys = rawKeys
-    .split(',')
-    .map(k => k.trim())
-    .filter(Boolean)
-
-  for (const geminiKey of geminiKeys) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(geminiKey)}`
-    for (const useSearch of [false, true]) {
-      try {
-        const body = { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
-        if (useSearch) body.tools = [{ google_search: {} }]
-        else body.generationConfig = { responseMimeType: 'application/json' }
-
-        const res = await fetchWithTimeout(
-          url,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body)
-          },
-          9000
-        )
-        if (!res.ok) {
-          console.warn(`Gemini ...${geminiKey.slice(-4)} search=${useSearch} -> ${res.status}`)
-          continue
-        }
-        const data = await res.json()
-        const candidate = data?.candidates?.[0]
-        const rawText = (candidate?.content?.parts || []).map(p => p?.text || '').join('\n')
-        const parsed = extractJsonObject(rawText)
-        if (parsed) {
-          const sources = (candidate?.groundingMetadata?.groundingChunks || [])
-            .map(ch => ({ title: ch?.web?.title || '', url: ch?.web?.uri || '' }))
-            .filter(s => s.url)
-            .slice(0, 5)
-          return {
-            summary: String(parsed.summary || '').trim(),
-            alerts: Array.isArray(parsed.alerts) ? parsed.alerts : null,
-            aiLabel: useSearch ? 'OSM Physics + Gemini Search' : 'OSM Physics + Gemini',
-            sources
-          }
-        }
-      } catch (err) {
-        console.warn(`Gemini ...${geminiKey.slice(-4)} error`, err)
-      }
-    }
-  }
-
-  return { summary: '', alerts: null, aiLabel: 'OpenStreetMap + IRC Physics', sources: [] }
 }
 
 function buildDeterministicAlerts(telemetry) {
@@ -756,21 +376,13 @@ export async function analyzeRoadCorridor(rawQuery) {
     throw new Error('Enter a highway, ghat road, or city to analyze.')
   }
 
-  // Instant cache hit (30 min)
   const cacheKey = query.toLowerCase()
   const cached = scanCache.get(cacheKey)
   if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
     return cached.result
   }
 
-  let geo = await geocodeCorridor(query)
-  if (!geo) {
-    const corrected = await resolveTypoWithGemini(query)
-    if (corrected) {
-      geo = await geocodeCorridor(corrected)
-    }
-  }
-
+  const geo = await geocodeCorridor(query)
   if (!geo) {
     throw new Error(
       `Could not find "${query}" on OpenStreetMap. Try a city or highway name (e.g. Darjeeling, Ooty, Durgapur).`

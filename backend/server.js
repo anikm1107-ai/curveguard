@@ -30,7 +30,128 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, ts: Date.now() })
 })
 
-// AI Advisory proxy: Groq primary -> Gemini fallback -> deterministic
+// ------------------------------------------------------------
+// Geocode proxy: Photon primary -> Nominatim fallback
+// ------------------------------------------------------------
+app.post('/api/geocode', async (req, res) => {
+  try {
+    const { query } = req.body || {}
+    if (!query) return res.status(400).json({ error: 'query required' })
+
+    // 1. Photon
+    try {
+      const r = await fetch(
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=1`,
+        { headers: { Accept: 'application/json', 'User-Agent': 'CurveGuard/1.0' } }
+      )
+      if (r.ok) {
+        const data = await r.json()
+        const f = data?.features?.[0]
+        const coords = f?.geometry?.coordinates
+        if (Array.isArray(coords) && coords.length >= 2) {
+          const [lng, lat] = coords
+          const p = f.properties || {}
+          const label = [p.name, p.city || p.county || p.state]
+            .filter(Boolean)
+            .join(', ')
+          return res.json({
+            displayName: label || query,
+            lat: Number(lat),
+            lng: Number(lng),
+            source: 'photon'
+          })
+        }
+      }
+    } catch (e) {
+      console.warn('Photon error', e.message)
+    }
+
+    // 2. Nominatim fallback
+    try {
+      const r = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`,
+        { headers: { Accept: 'application/json', 'User-Agent': 'CurveGuard/1.0' } }
+      )
+      if (r.ok) {
+        const results = await r.json()
+        const hit = Array.isArray(results) ? results[0] : null
+        if (hit) {
+          return res.json({
+            displayName: String(hit.display_name || query)
+              .split(',')
+              .slice(0, 2)
+              .join(', '),
+            lat: Number(hit.lat),
+            lng: Number(hit.lon),
+            source: 'nominatim'
+          })
+        }
+      }
+    } catch (e) {
+      console.warn('Nominatim error', e.message)
+    }
+
+    res.status(404).json({ error: 'Location not found' })
+  } catch (err) {
+    console.error('Geocode proxy error', err)
+    res.status(500).json({ error: 'Geocode failed' })
+  }
+})
+
+// ------------------------------------------------------------
+// Overpass proxy (server-side, avoids browser CORS)
+// ------------------------------------------------------------
+app.post('/api/overpass', async (req, res) => {
+  try {
+    const { lat, lng, radius = 2500 } = req.body || {}
+    if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) {
+      return res.status(400).json({ error: 'lat and lng are required' })
+    }
+
+    const ql = `[out:json][timeout:15];
+(
+  way["highway"~"^(trunk|primary|secondary|tertiary)$"](around:${radius},${lat},${lng});
+  node["amenity"~"^(school|hospital)$"](around:${radius},${lat},${lng});
+);
+out geom 100;`
+
+    const endpoints = [
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.openstreetmap.ru/api/interpreter',
+      'https://overpass.private.coffee/api/interpreter'
+    ]
+
+    for (const endpoint of endpoints) {
+      try {
+        const r = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'CurveGuard/1.0 (https://curveguard.netlify.app)'
+          },
+          body: `data=${encodeURIComponent(ql)}`
+        })
+        if (!r.ok) continue
+        const data = await r.json()
+        if (Array.isArray(data?.elements)) {
+          return res.json({ elements: data.elements })
+        }
+      } catch (e) {
+        console.warn(`Overpass ${endpoint} error`, e.message)
+      }
+    }
+
+    res.status(503).json({ error: 'Overpass servers unavailable. Please retry.' })
+  } catch (err) {
+    console.error('Overpass proxy error', err)
+    res.status(500).json({ error: 'Overpass proxy failed' })
+  }
+})
+
+// ------------------------------------------------------------
+// AI Advisory proxy: Groq primary -> Gemini fallback
+// ------------------------------------------------------------
 app.post('/api/advisory', async (req, res) => {
   try {
     const { location, telemetry, recalledMemory } = req.body || {}
@@ -70,6 +191,8 @@ app.post('/api/advisory', async (req, res) => {
               sources: []
             })
           }
+        } else {
+          console.warn('Groq status', r.status)
         }
       } catch (e) {
         console.warn('Groq error', e.message)
@@ -129,12 +252,14 @@ app.post('/api/advisory', async (req, res) => {
       sources: []
     })
   } catch (err) {
-    console.error(err)
-    res.status(500).json({ error: 'Advisory failed' })
+    console.error('Advisory error', err)
+    res.status(500).json({ error: 'Advisory generation failed' })
   }
 })
 
+// ------------------------------------------------------------
 // Geniffy recall proxy
+// ------------------------------------------------------------
 app.post('/api/geniffy/context', async (req, res) => {
   try {
     const apiKey = process.env.GENIFFY_API_KEY
@@ -168,7 +293,9 @@ app.post('/api/geniffy/context', async (req, res) => {
   }
 })
 
-// Geniffy save proxy
+// ------------------------------------------------------------
+// Geniffy memory save proxy
+// ------------------------------------------------------------
 app.post('/api/geniffy/memories', async (req, res) => {
   try {
     const apiKey = process.env.GENIFFY_API_KEY
@@ -193,7 +320,10 @@ app.post('/api/geniffy/memories', async (req, res) => {
 function buildPrompt(location, telemetry, recalledMemory) {
   const topCurvesText = (telemetry.curves || [])
     .slice(0, 4)
-    .map(c => `${c.name} (R=${c.radius}m, safe ${c.safeSpeed} km/h, approach ${c.approachSpeed} km/h, ${c.risk})`)
+    .map(
+      c =>
+        `${c.name} (R=${c.radius}m, safe ${c.safeSpeed} km/h, approach ${c.approachSpeed} km/h, ${c.risk})`
+    )
     .join('; ')
 
   return `You are a road-safety advisor for CurveGuard.
