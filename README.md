@@ -1,4 +1,4 @@
-# CurveGuard
+# 
 
 **Real-time rural road curve intelligence and safe-speed advisory platform**
 
