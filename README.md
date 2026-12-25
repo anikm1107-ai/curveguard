@@ -19,7 +19,7 @@ The platform is designed to:
 - Compute safe speeds using the IRC highway formula `v = √(R × g × (e + f))`.
 - Classify bends as High, Medium, or Low risk based on radius and approach-speed gap.
 - Identify mapped school and hospital zones along the corridor.
-- Generate actionable driver alerts and corridor summaries using Groq/Gemini AI.
+- Generate actionable driver alerts and corridor summaries using Groq/Gemini AI via the Render backend.
 - Save and recall corridor memory across sessions using Geniffy.
 - Provide an Emergency Centre with saved house address and local emergency contacts (hospital, police, friend) and one-tap dialling (112 + contacts).
 
@@ -31,74 +31,23 @@ The platform is designed to:
 flowchart TD
     U[Driver / Road Safety Officer / Guest] --> FE[CurveGuard Frontend<br/>React • Vite • Tailwind CSS]
 
-    FE -->|Env key + JSON prompt| AI[Groq API<br/>Primary Advisory]
+    FE -->|/api/advisory| BE[Render Backend<br/>Node.js + Express]
+
+    BE -->|Server-side key + JSON prompt| AI[Groq API<br/>Primary Advisory]
     AI -.->|Fallback if rate-limited| GEM[Gemini API<br/>Backup Advisory]
 
     FE -->|HTTPS| OSM[OpenStreetMap Data Layer<br/>Photon • Nominatim • Overpass]
     OSM --> PHY[Circumcircle Radius + IRC Safe Speed]
     PHY --> FE
 
-    FE -->|Vite proxy /geniffy| MEM[Geniffy Memory Layer<br/>Corridor Recall + Save]
-    MEM --> FE
+    FE -->|/api/geniffy/*| BE
+    BE -->|Server-side key| MEM[Geniffy Memory Layer<br/>Corridor Recall + Save]
+    MEM --> BE
 
     FE -->|Optional Sign In / OTP| AUTH[Supabase Auth]
     AUTH --> DB[(Supabase PostgreSQL<br/>profiles + RLS)]
 
     FE --> MAP[Leaflet Risk Map • Recharts • Curve Table • Driver Alerts]
-    FE --> EMG[Emergency Centre<br/>localStorage + tel: dialling]
-
+    FE --> EMG[Emergency Centre<br/>localStorage + tel: dialling] 
     Main components
-Component	Responsibility
-Frontend	Overview dashboard, AI corridor scanner, interactive Leaflet risk map, curve register table, risk charts, driver alerts feed, dark/light atmospheric UI
-OpenStreetMap Data Layer	Geocode road/city via Photon + Nominatim fallback; fetch real highway ways, schools, and hospitals via multi-mirror Overpass API
-IRC Physics Engine	Compute curve radius from 3-point circumcircle geometry; calculate safe speed using v = √(R·g·(e+f)); classify High/Medium/Low risk
-Groq AI Advisory	Primary fast JSON advisory generator (openai/gpt-oss-120b) grounded in real measured curves, schools, hospitals
-Gemini AI Advisory	Fallback advisory (gemini-3.1-flash-lite, multi-key rotation, search grounding optional) when Groq rate-limits
-Geniffy Memory Layer	Per-space corridor recall via /geniffy/context and background memory save via /geniffy/memories
-Supabase Auth + DB	Optional non-blocking email + 6-digit OTP registration/sign-in; profiles table with RLS and auto-create trigger
-Emergency Centre	Saves house number, house address, nearest hospital, police station, and friend contact in localStorage; hides form after save; one-tap Call Emergency (112 + Contacts)
-Current frontend
-src/App.jsx — main shell, AI corridor scanner, page switching, theme + demo + ride state.
-
-src/components/RiskMap.jsx — Leaflet map with curve and zone markers, risk filter, demo/ride controls.
-
-src/components/StatCards.jsx — KPI strip (total curves, high risk, schools, hospitals).
-
-src/components/RiskCharts.jsx — Recharts curve severity profile and risk distribution.
-
-src/components/CurveTable.jsx — priority curve register with search and risk filter.
-
-src/components/DriverAlerts.jsx — AI-generated hazard alerts feed.
-
-src/components/EmergencyPanel.jsx — GPS capture + Call 112 + saved house/contact form + one-tap multi-contact dialling.
-
-src/components/AuthPanel.jsx — optional Sign In / Sign Up modal with email + password and 6-digit OTP flow.
-
-src/components/Header.jsx — pill navigation, global search, demo toggle, theme toggle, Sign In / Sign Out button.
-
-src/services/aiRoadService.js — OSM geocoding, Overpass fetch, physics engine, AI advisory (Groq → Gemini), Geniffy memory, scan cache.
-
-src/hooks/useAuth.js — Supabase session hook.
-
-src/lib/supabase.js — Supabase client.
-
-src/index.css — full glassmorphic design system, atmospheric night/day backgrounds, responsive layout.
-
-MVP scope
-The first working MVP demonstrates one complete flow:
-
-User enters a road, ghat, or city in the AI corridor scanner (e.g., "Rohini Road to Kurseong, West Bengal" or "Delhi Road, West Bengal").
-
-Frontend geocodes the location via Photon / Nominatim.
-
-Frontend fetches real road geometry, schools, and hospitals from Overpass API mirrors.
-
-Physics engine measures curve radii and computes IRC safe speeds.
-
-Groq (primary) or Gemini (fallback) generates a grounded JSON summary and 3–4 driver alerts.
-
-Dashboard updates with real curves, risk counts, interactive map, charts, and curve register.
-
-Geniffy recall/save runs in parallel to preserve corridor memory across sessions.
-
-Optionally, a guest can sign in via email + 6-digit OTP to persist a profile; the dashboard remains fully browsable without login.
+<div style="border: 1px solid #30363d; border-radius: 10px; padding: 16px; background: #0d1117; color: #c9d1d9;"><table style="width: 100%; border-collapse: collapse; margin: 0; color: #c9d1d9;"> <thead> <tr style="border-bottom: 1px solid #30363d; text-align: left;"> <th style="padding: 10px 12px; border-bottom: 1px solid #30363d;">Component</th> <th style="padding: 10px 12px; border-bottom: 1px solid #30363d;">Responsibility</th> </tr> </thead> <tbody> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Frontend</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Overview dashboard, AI corridor scanner, interactive Leaflet risk map, curve register table, risk charts, driver alerts feed, dark/light atmospheric UI</td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Render Backend</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Node.js + Express API proxy hiding Groq, Gemini, and Geniffy keys from the browser; <code>/api/advisory</code>, <code>/api/geniffy/context</code>, <code>/api/geniffy/memories</code>, <code>/api/health</code></td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>OpenStreetMap Data Layer</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Geocode road/city via Photon + Nominatim fallback; fetch real highway ways, schools, and hospitals via multi-mirror Overpass API</td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>IRC Physics Engine</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Compute curve radius from 3-point circumcircle geometry; calculate safe speed using <code>v = √(R·g·(e+f))</code>; classify High/Medium/Low risk</td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Groq AI Advisory</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Primary fast JSON advisory generator (<code>openai/gpt-oss-120b</code>) grounded in real measured curves, schools, hospitals</td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Gemini AI Advisory</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Fallback advisory (<code>gemini-3.1-flash-lite</code>, multi-key rotation, search grounding optional) when Groq rate-limits</td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Geniffy Memory Layer</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Per-space corridor recall via <code>/api/geniffy/context</code> and background memory save via <code>/api/geniffy/memories</code></td> </tr> <tr> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;"><strong>Supabase Auth + DB</strong></td> <td style="padding: 10px 12px; border-bottom: 1px solid #21262d;">Optional non-blocking email + 6-digit OTP registration/sign-in; <code>profiles</code> table with RLS and auto-create trigger</td> </tr> <tr> <td style="padding: 10px 12px;"><strong>Emergency Centre</strong></td> <td style="padding: 10px 12px;">Saves house number, house address, nearest hospital, police station, and friend contact in <code>localStorage</code>; hides form after save; one-tap <code>Call Emergency (112 + Contacts)</code></td> </tr> </tbody> </table></div>
