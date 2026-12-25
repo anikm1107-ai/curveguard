@@ -1,0 +1,152 @@
+```html
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>My Useful Links</title>
+
+    <style>
+        /* Basic page styling */
+        body {
+            font-family: Arial, sans-serif;
+            background: linear-gradient(135deg, #74ebd5, #ACB6E5);
+            margin: 0;
+            min-height: 100vh;
+
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        /* Main container */
+        .container {
+            background: white;
+            width: 400px;
+            padding: 30px;
+            text-align: center;
+            border-radius: 15px;
+            box-shadow: 0 5px 20px rgba(0, 0, 0, 0.2);
+        }
+
+        /* Clock */
+        #clock {
+            font-size: 32px;
+            font-weight: bold;
+            margin-bottom: 20px;
+        }
+
+        h1 {
+            color: #333;
+        }
+
+        p {
+            color: #666;
+            font-size: 17px;
+        }
+
+        /* Links */
+        .links {
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+            margin-top: 25px;
+        }
+
+        .links a {
+            text-decoration: none;
+            color: white;
+            background: #333;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 18px;
+
+            transition: 0.3s;
+        }
+
+        /* Hover effect */
+        .links a:hover {
+            transform: scale(1.05);
+            background: #555;
+        }
+
+        /* Footer */
+        footer {
+            margin-top: 25px;
+            color: #888;
+            font-size: 14px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="container">
+
+        <!-- Clock -->
+        <div id="clock">00:00:00</div>
+
+        <h1>Welcome to My Website</h1>
+
+        <p>Here are some useful websites:</p>
+
+        <div class="links">
+
+            <a href="https://www.google.com" target="_blank">
+                🔍 Google
+            </a>
+
+            <a href="https://www.youtube.com" target="_blank">
+                ▶️ YouTube
+            </a>
+
+            <a href="https://www.linkedin.com" target="_blank">
+                💼 LinkedIn
+            </a>
+
+        </div>
+
+        <footer>
+            My First HTML, CSS & JavaScript Website
+        </footer>
+
+    </div>
+
+
+    <script>
+
+        // Function to display the current time
+        function updateClock() {
+
+            // Get the current date and time
+            let now = new Date();
+
+            // Get hours, minutes and seconds
+            let hours = now.getHours();
+            let minutes = now.getMinutes();
+            let seconds = now.getSeconds();
+
+            // Add 0 before single-digit numbers
+            hours = String(hours).padStart(2, "0");
+            minutes = String(minutes).padStart(2, "0");
+            seconds = String(seconds).padStart(2, "0");
+
+            // Display the time
+            document.getElementById("clock").innerHTML =
+                hours + ":" + minutes + ":" + seconds;
+        }
+
+        // Run the function immediately
+        updateClock();
+
+        // Update the clock every 1 second
+        setInterval(updateClock, 1000);
+
+    </script>
+
+</body>
+
+</html>
+```
